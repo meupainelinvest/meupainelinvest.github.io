@@ -167,6 +167,18 @@
     <p class="text-xs text-slate-500 mt-3">Rendimentos brutos, antes de IR e IOF, como mostram os apps dos bancos. Dias passados usam o CDI diário real do Banco Central; o futuro usa o CDI atual. Nas retiradas e vendas, o ganho mostrado é o realizado na data.</p>
   </div>
   <div class="card lg:col-span-3">
+    <h2>Rendimento diário das caixinhas</h2>
+    <div class="flex flex-wrap items-end gap-2 mb-3">
+      <div><label class="lbl" for="dy-per">Período</label><select id="dy-per" class="inp !w-auto" onchange="UI.dyPer = this.value; saveUI(); renderDaily()"><option value="7">Últimos 7 dias</option><option value="30">Últimos 30 dias</option><option value="90">Últimos 90 dias</option><option value="0">Tudo</option></select></div>
+    </div>
+    <div id="dy-sum" class="grid grid-cols-2 md:grid-cols-4 gap-2 text-sm mb-3"></div>
+    <div class="grid md:grid-cols-2 gap-4">
+      <div class="h-[240px]"><canvas id="dyChart" role="img" aria-label="Rendimento diário por caixinha"></canvas></div>
+      <div id="dy-list" class="max-h-[240px] overflow-auto text-sm"></div>
+    </div>
+    <p class="text-xs text-slate-500 mt-2">Rendimento bruto de cada dia útil, antes de IR e IOF, calculado com o CDI diário do Banco Central. O dia só entra depois de encerrado, e cada aporte começa a render conforme a opção da caixinha.</p>
+  </div>
+  <div class="card lg:col-span-3">
     <h2>Simulador de Bitcoin e ações</h2>
     <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2 items-end">
       <div class="col-span-2 md:col-span-1"><label class="lbl" for="a-asset">Ativo</label><select id="a-asset" class="inp" onchange="onAsset()"></select></div>
@@ -328,7 +340,7 @@ let CDIH = read('inv-cdi', {});
 let UI = read('inv-ui', {});
 UI.sim = UI.sim || {mon:500, months:12}; UI.collapsed = UI.collapsed || {}; UI.fx = UI.fx || {}; UI.cv = UI.cv || {cur:'EUR', mode:'brl'};
 const saveUI = () => write('inv-ui', UI);
-const VERSION = '2.6.2 · nov/2026';
+const VERSION = '2.8.0 · dez/2026';
 const btcPx = () => (UI.fx.valueApp && +UI.fx.btcSell > 0) ? +UI.fx.btcSell : M.btc;
 const fxPx = k => (UI.fx.useApp && +UI.fx[k] > 0) ? +UI.fx[k] : M.btc;
 const LOSS = '<span class="inline-flex items-center gap-1 text-xs text-rose-400 font-normal ml-2 whitespace-nowrap"><span class="inline-block w-2 h-2 rounded-full bg-rose-400 animate-pulse"></span>prejuízo</span>';
@@ -351,7 +363,7 @@ function tick() {
   const pp = Object.fromEntries(new Intl.DateTimeFormat('en-US', {timeZone:'America/Sao_Paulo', weekday:'short', hour:'numeric', hour12:false}).formatToParts(n).map(x => [x.type, x.value]));
   const aberto = !['Sat', 'Sun'].includes(pp.weekday) && (+pp.hour % 24) >= 10 && (+pp.hour % 24) < 17;
   $('greet').innerHTML = (hr < 12 ? 'Bom dia' : hr < 18 ? 'Boa tarde' : 'Boa noite') + ', Marco · <span title="Pregão regular das 10h às 17h em dias úteis (não considera feriados)"><span class="' + (aberto ? 'text-emerald-400' : 'text-slate-500') + '">●</span> B3 ' + (aberto ? 'aberta' : 'fechada') + '</span>';
-  if (lastUpdate) $('status').textContent = 'Cotações atualizadas há ' + Math.round((Date.now()-lastUpdate)/1000) + 's';
+  if (lastUpdate) $('status').textContent = 'Cotações atualizadas há ' + Math.round((Date.now()-lastUpdate)/1000) + 's · rendimentos das caixinhas contados até ' + fd(addDays(today(), -1)) + (CDIH.to && !cdiErr ? ' · CDI diário do Banco Central até ' + fd(CDIH.to) : ' · CDI diário indisponível, usando estimativa');
 }
 setInterval(tick, 1000); tick();
 
@@ -376,7 +388,7 @@ async function loadMarket() {
   const res = await Promise.allSettled(jobs);
   if (res.some(r => r.status === 'fulfilled')) { lastUpdate = Date.now(); write('inv-mkt', M); }
   if (res.some(r => r.status === 'rejected')) $('status').textContent = 'Algumas cotações falharam; usando o último valor salvo.';
-  renderMarket(); syncBtcPrice(); renderQuotes(); compare(); renderFx(); renderCur();
+  renderMarket(); syncBtcPrice(); renderQuotes(); compare(); renderFx(); renderCur(); loadCdiHist();
   if ($('boxes').contains(document.activeElement) || $('adm-list').contains(document.activeElement)) { renderDca(); renderPie(); renderHist(); } else renderAll();
 }
 function renderMarket() {
@@ -431,27 +443,31 @@ function dayRate(d) {
   return wd === 0 || wd === 6 ? 0 : approxRate();
 }
 const lastRate = () => (CDIH.map && CDIH.map[CDIH.to] != null) ? CDIH.map[CDIH.to] / 100 : approxRate();
+let cdiTry = 0, cdiErr = false;
 async function loadCdiHist() {
   const dates = S.boxes.flatMap(b => b.deps.map(d => d.date));
   if (!dates.length) return;
   const from = dates.reduce((a, c) => a < c ? a : c);
-  if (CDIH.from && CDIH.from <= from && CDIH.to >= addDays(today(), -1)) return;
+  const need = !(CDIH.from && CDIH.from <= from), fresh = CDIH.to >= addDays(today(), -1);
+  if (!need && fresh) return;
+  if (!need && Date.now() - cdiTry < 30 * 60e3) return;
+  cdiTry = Date.now();
   try {
     const d = await getJson(`https://api.bcb.gov.br/dados/serie/bcdata.sgs.12/dados?formato=json&dataInicial=${fd(from)}&dataFinal=${fd(today())}`);
     const map = {}; let to = '';
     d.forEach(x => { const [dd, mm, yy] = x.data.split('/'), k = `${yy}-${mm}-${dd}`; map[k] = parseFloat(x.valor); if (k > to) to = k; });
-    if (!to) return;
-    CDIH = {from, to, map}; write('inv-cdi', CDIH); renderAll(); simulate();
-  } catch (e) {}
+    if (!to) { cdiErr = true; return; }
+    cdiErr = false; CDIH = {from, to, map}; write('inv-cdi', CDIH); renderAll(); simulate();
+  } catch (e) { cdiErr = true; }
 }
 /* Simulação diária: o ganho de cada dia é dividido entre os aportes na proporção do saldo (o aporte só rende a partir do dia seguinte). Até o limite rende pct% do CDI; acima, pct2%. */
 function runLots(items, b, end, wds) {
   end = end || today();
   const dd = (a, c) => Math.max(0, Math.round((new Date(c + 'T12:00:00') - new Date(a + 'T12:00:00')) / 864e5));
   const lots = items.map(x => ({...x, v:x.amount, a:x.amount}));
-  if (!lots.length) { const e = []; e.real = []; return e; }
-  const lim = b.limit > 0 ? b.limit : Infinity, p1 = b.pct / 100, p2 = (b.pct2 ?? 100) / 100, pa = (b.pctAfter ?? 100) / 100, noTax = b.tax === 'iso';
-  const W = (wds || []).filter(w => w.date <= end).map(w => ({...w})).sort((x, y) => x.date.localeCompare(y.date)), real = [];
+  if (!lots.length) { const e = []; e.real = []; e.daily = []; return e; }
+  const lim = b.limit > 0 ? b.limit : Infinity, p1 = b.pct / 100, p2 = (b.pct2 ?? 100) / 100, pa = (b.pctAfter ?? 100) / 100, noTax = b.tax === 'iso', same = b.rend === 'same';
+  const W = (wds || []).filter(w => w.date <= end).map(w => ({...w})).sort((x, y) => x.date.localeCompare(y.date)), real = [], daily = [];
   /* retirada: sai primeiro o aporte mais antigo; IR e IOF são calculados na data da retirada */
   const doW = (w, d) => {
     let need = w.amount, taken = 0, prin = 0, gain = 0, tax = 0, iofS = 0, irS = 0;
@@ -467,15 +483,15 @@ function runLots(items, b, end, wds) {
     while (wi < W.length && W[wi].date <= d) doW(W[wi++], d);
     const r = dayRate(d);
     if (r) {
-      const act = lots.filter(l => l.start < d), B = act.reduce((a, l) => a + l.v, 0);
-      if (B) { const on = !(b.until && d > b.until), L = on ? lim : Infinity, q1 = on ? p1 : pa, q2 = on ? p2 : pa; const eff = r * (Math.min(B, L) * q1 + Math.max(0, B - L) * q2) / B; act.forEach(l => l.v *= 1 + eff); }
+      const act = lots.filter(l => same ? l.start <= d : l.start < d), B = act.reduce((a, l) => a + l.v, 0);
+      if (B) { const on = !(b.until && d > b.until), L = on ? lim : Infinity, q1 = on ? p1 : pa, q2 = on ? p2 : pa; const eff = r * (Math.min(B, L) * q1 + Math.max(0, B - L) * q2) / B; act.forEach(l => l.v *= 1 + eff); daily.push({d, g:B * eff}); }
     }
     d = addDays(d, 1);
   }
   while (wi < W.length) doW(W[wi++], end);
   const out = lots.map(l => { const age = dd(l.start, end), g = l.v - l.a, iof = noTax ? 0 : g * iofRate(age), ir = noTax ? 0 : (g - iof) * irRate(age);
     return {age, g, v:l.v, principal:l.a, iof, ir, rate:noTax ? 0 : irRate(age), tax:iof + ir, net:l.v - iof - ir}; });
-  out.real = real; return out;
+  out.real = real; out.daily = daily; return out;
 }
 /* Rendimento bruto por dia útil sobre o saldo B, respeitando a faixa do limite */
 function dayYield(b, B) {
@@ -488,7 +504,7 @@ function boxCalc(b) {
   const t = {dep:0, bal:0, unr:0, tax:0, iof:0, ir:0, net:0, wd:0, wdGain:0, wdTax:0, wdIof:0, wdIr:0, wdNet:0, items:{}, wds:{}};
   b.deps.forEach((d, i) => { const c = res[i]; t.items[d.id] = c; t.dep += d.amount; t.bal += c.v; t.unr += c.g; t.tax += c.tax; t.iof += c.iof; t.ir += c.ir; t.net += c.net; });
   (res.real || []).forEach(r => { t.wds[r.id] = r; t.wd += r.taken; t.wdGain += r.gain; t.wdTax += r.tax; t.wdIof += r.iof; t.wdIr += r.ir; t.wdNet += r.net; });
-  t.inv = t.dep; t.g = t.unr + t.wdGain; t.day = dayYield(b, t.bal);
+  t.inv = t.dep; t.g = t.unr + t.wdGain; t.day = dayYield(b, t.bal); t.daily = res.daily || [];
   return t;
 }
 const cell = (l, v, c = '') => `<div class="bg-slate-900 border border-slate-800 rounded-lg p-2"><span class="lbl !mb-0">${l}</span><b class="${c}">${v}</b></div>`;
@@ -559,6 +575,17 @@ function admMove(id, d) {
   if (i < 0 || j < 0 || j >= S.boxes.length) return;
   [S.boxes[i], S.boxes[j]] = [S.boxes[j], S.boxes[i]]; save(); renderAll();
 }
+function chkText(b, t) {
+  const chk = +b.chk || 0;
+  if (!(chk > 0)) return '<span class="text-slate-500">Digite o saldo que o app mostra agora, e o painel mostra a diferença.</span>';
+  const sg = v => (v >= 0 ? '+' : '') + brl.format(v), d1 = chk - t.bal, d2 = chk - t.net;
+  const prin = t.bal - t.unr, yApp = chk - prin, ratio = t.unr > 0 ? yApp / t.unr * 100 : null;
+  const alt = boxCalc({...b, rend:b.rend === 'same' ? 'next' : 'same'}).bal;
+  return `Painel: bruto <b>${brl.format(t.bal)}</b> · líquido <b>${brl.format(t.net)}</b>. App menos painel: <b>${sg(d1)}</b> frente ao bruto e <b>${sg(d2)}</b> frente ao líquido. ` +
+    (Math.abs(d1) < 1 ? '<span class="text-emerald-400">O bruto bate com o app.</span> ' : '') +
+    (ratio != null && Math.abs(d1) >= 1 ? `O rendimento do app (${brl.format(yApp)}) equivale a ${num(ratio, 1)}% do que o painel calcula (${brl.format(t.unr)}). ` : '') +
+    `Se o aporte rendesse ${b.rend === 'same' ? 'só a partir do dia seguinte' : 'desde o próprio dia'}, o bruto seria ${brl.format(alt)}.`;
+}
 function renderAdm() {
   const el = $('adm-list'); if (!el) return;
   const f = (l, inner) => `<div><label class="lbl">${l}</label>${inner}</div>`;
@@ -572,13 +599,18 @@ function renderAdm() {
         <button class="chip" ${i === S.boxes.length - 1 ? 'disabled' : ''} onclick="admMove(${b.id},1)" aria-label="Mover para baixo">↓</button>
         <button class="chip hover:text-rose-400" onclick="delBox(${b.id})">Excluir</button>
       </div>
-      <div class="grid grid-cols-2 md:grid-cols-6 gap-2">
+      <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-2">
         ${f('% CDI até o limite', ni(b.id, 'pct', b.pct, 0.5))}
         ${f('Limite (R$; 0 = sem limite)', ni(b.id, 'limit', b.limit, 100))}
         ${f('% CDI acima do limite', ni(b.id, 'pct2', b.pct2 ?? 100, 0.5))}
         ${f('Promoção até (opcional)', `<input class="inp" type="date" value="${b.until || ''}" onchange="upd(${b.id},'until',this.value)">`)}
         ${f('% CDI depois da promoção', ni(b.id, 'pctAfter', b.pctAfter ?? 100, 0.5))}
+        ${f('O aporte rende', `<select class="inp" onchange="upd(${b.id},'rend',this.value)"><option value="next" ${b.rend !== 'same' ? 'selected' : ''}>A partir do dia seguinte</option><option value="same" ${b.rend === 'same' ? 'selected' : ''}>A partir do próprio dia</option></select>`)}
         ${f('Imposto', `<select class="inp" onchange="upd(${b.id},'tax',this.value)"><option value="reg" ${b.tax !== 'iso' ? 'selected' : ''}>IR regressivo + IOF</option><option value="iso" ${b.tax === 'iso' ? 'selected' : ''}>Isento de IR e IOF</option></select>`)}
+      </div>
+      <div class="mt-3 grid md:grid-cols-6 gap-2 items-start">
+        <div><label class="lbl">Saldo no app hoje (R$)</label>${ni(b.id, 'chk', b.chk || '', 0.01)}</div>
+        <p class="md:col-span-5 text-xs text-slate-400 md:pt-5">${chkText(b, t)}</p>
       </div>
       <p class="text-xs text-slate-500 mt-2">${ruleText(b)}</p></div>`; }).join('') || '<p class="text-sm text-slate-400">Nenhuma caixinha. Crie a primeira abaixo.</p>';
 }
@@ -950,6 +982,28 @@ function convert() {
   }
 }
 function clearConv() { ['brl', 'amt', 'spread', 'iof'].forEach(k => $('cv-' + k).value = ''); UI.cv = {cur:$('cv-cur').value, mode:'brl'}; saveUI(); convert(); }
+/* Rendimento diário das caixinhas */
+const dyChart = new Chart($('dyChart'), {type:'bar', data:{labels:[], datasets:[]},
+  options:{responsive:true, maintainAspectRatio:false, interaction:{intersect:false, mode:'index'}, plugins:{legend:{labels:{boxWidth:10}}, tooltip:{callbacks:{label:c => c.dataset.label + ': ' + brl.format(c.parsed.y)}}},
+    scales:{x:{stacked:true, grid:{color:'#1e293b'}, ticks:{maxTicksLimit:8}}, y:{stacked:true, grid:{color:'#1e293b'}, ticks:{callback:v => brl.format(v)}}}}});
+function renderDaily() {
+  const per = +($('dy-per').value || 30), by = {};
+  S.boxes.forEach((b, i) => boxCalc(b).daily.forEach(x => { (by[x.d] = by[x.d] || {})[i] = x.g; }));
+  let dates = Object.keys(by).sort();
+  if (per) { const lim = addDays(today(), -per); dates = dates.filter(d => d >= lim); }
+  const tot = d => Object.values(by[d]).reduce((a, v) => a + v, 0), sum = dates.reduce((a, d) => a + tot(d), 0);
+  const last = dates[dates.length - 1];
+  $('dy-sum').innerHTML = dates.length
+    ? cell('Rendimento no período', '+' + brl.format(sum), 'text-emerald-400') + cell('Média por dia útil', brl.format(sum / dates.length)) + cell('Dias com rendimento', String(dates.length)) + cell('Último dia (' + fd(last) + ')', '+' + brl.format(tot(last)), 'text-emerald-400')
+    : cell('Rendimento no período', brl.format(0));
+  dyChart.data.labels = dates.map(d => d.slice(8) + '/' + d.slice(5, 7));
+  dyChart.data.datasets = S.boxes.map((b, i) => ({label:b.name, data:dates.map(d => (by[d] && by[d][i]) || 0), backgroundColor:COLORS[i % COLORS.length], borderRadius:2}));
+  dyChart.update();
+  $('dy-list').innerHTML = dates.length
+    ? `<table class="w-full text-left text-xs"><thead><tr class="text-slate-400"><th class="pb-1">Dia</th>${S.boxes.map(b => `<th class="pr-2">${esc(b.name)}</th>`).join('')}<th>Total</th></tr></thead><tbody>` +
+      dates.slice().reverse().map(d => `<tr class="border-t border-slate-800"><td class="py-1 pr-2 text-slate-400 whitespace-nowrap">${fd(d)}</td>${S.boxes.map((b, i) => `<td class="pr-2 whitespace-nowrap">${by[d][i] != null ? brl.format(by[d][i]) : '—'}</td>`).join('')}<td class="whitespace-nowrap text-emerald-400">${brl.format(tot(d))}</td></tr>`).join('') + '</tbody></table>'
+    : '<p class="py-2 text-slate-400">Ainda não há dias de rendimento. Um aporte só começa a render depois de um dia útil completo.</p>';
+}
 function renderHist() {
   const ev = [], st = dcaStats(), qtot = S.dca.reduce((a, x) => a + x.brl / x.price, 0);
   S.boxes.forEach(b => {
@@ -995,17 +1049,17 @@ function exportData() {
   a.href = URL.createObjectURL(new Blob([JSON.stringify(S, null, 2)], {type:'application/json'}));
   a.download = 'meus-investimentos.json'; a.click();
 }
-function renderAll() { renderBoxes(); renderDca(); renderPie(); renderHist(); renderAdm(); }
+function renderAll() { renderBoxes(); renderDca(); renderPie(); renderHist(); renderDaily(); renderAdm(); }
 
 /* Tema claro/escuro */
 function applyTheme(t) {
   const l = t === 'light', txt = l ? '#475569' : '#94a3b8', grid = l ? '#e2e8f0' : '#1e293b';
   document.documentElement.classList.toggle('light', l);
   Chart.defaults.color = txt;
-  [btcChart, histChart, gainChart, assetChart].forEach(c => ['x','y'].forEach(a => { c.options.scales[a].grid.color = grid; c.options.scales[a].ticks.color = txt; }));
+  [btcChart, histChart, gainChart, assetChart, dyChart].forEach(c => ['x','y'].forEach(a => { c.options.scales[a].grid.color = grid; c.options.scales[a].ticks.color = txt; }));
   pie.options.plugins.legend.labels.color = txt;
   pie.data.datasets[0].borderColor = l ? '#fff' : '#0f172a';
-  btcChart.update(); pie.update(); histChart.update(); gainChart.update(); assetChart.update();
+  btcChart.update(); pie.update(); histChart.update(); gainChart.update(); assetChart.update(); dyChart.update();
   $('theme-btn').textContent = l ? 'Escuro' : 'Claro';
   document.querySelector('meta[name=theme-color]').content = l ? '#f1f5f9' : '#020617';
   write('inv-theme', t);
@@ -1065,6 +1119,7 @@ $('cv-cur').innerHTML = Object.entries(CUR).map(([k, v]) => `<option value="${k}
 $('cv-cur').value = UI.cv.cur || 'EUR'; $('cv-brl').value = UI.cv.brl ?? ''; $('cv-amt').value = UI.cv.amt ?? ''; $('cv-spread').value = UI.cv.spread ?? ''; $('cv-iof').value = UI.cv.iof ?? '';
 $('adm-preset').innerHTML = Object.entries(PRESETS).map(([k, v]) => `<option value="${k}">${v[0]}</option>`).join('');
 showTab('dash', true);
+$('dy-per').value = UI.dyPer || '30';
 $('ver').textContent = VERSION; applyPin(); initCollapse();
 $('d-date').value = today(); $('sl-date').value = today();
 renderMarket(); renderAll(); renderFx(); renderCur(); simulate();
